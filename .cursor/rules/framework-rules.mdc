@@ -1,0 +1,223 @@
+---
+description: Rules for the BiMonitor Framework shared library (com.navis.framework)
+globs: **/*.java, **/*.gradle, **/*.properties
+alwaysApply: true
+---
+
+# BiMonitor Framework — Repository Rules
+
+> This is the **shared framework library** consumed by `bimonitor`, `bi-consumer`, and `analytics`.
+> It defines the core contracts, base classes, Kafka infrastructure, multi-tenancy, and REST endpoints.
+> Changes here impact ALL downstream consumers. `bootJar` is disabled — this publishes as a plain JAR.
+
+---
+
+## 1. Project Identity
+
+- **Base package:** `com.navis.framework`
+- **Group/artifact:** `com.navis.framework:bimonitor-framework`
+- **Version:** `externalVersion` in `gradle.properties` (currently `1.8`)
+- **Published to:** Nexus (`maven-releases` / `maven-navis-snapshot`)
+- **Java:** 17, Spring Boot 3.3.3 (BOM only, no `bootJar`)
+- **NOT a Spring Boot application** — no `main()`, no `@SpringBootApplication`
+- **No tests** in this repository
+
+---
+
+## 2. Package Structure
+
+```
+com.navis.framework
+├── config/              # HibernateConfig, AppConfig, DBConfig, TenantContext, etc.
+├── controller/          # MessageRecieveController (@RestController)
+├── db/                  # BaseBiMonitorObject, AuditEntity, field change types
+│   ├── agg/event/       # Aggregation event data objects
+│   └── config/          # IAppConfigData interface
+├── enums/               # BusEventTypeEnum, TransformOperationEnum, etc.
+├── event/               # IBusEvent, AbstractBusEvent, ValueHolder, ValueMap
+├── exception/           # DatabaseConnectionException, RecordNotFoundException, etc.
+├── flyway/              # FlywayConfiguration (per-tenant migration)
+│   └── enums/           # DbTypeEnum
+├── job/                 # AbstractJobService, IJobService, JobInitializer
+├── kafka/
+│   ├── consumer/        # AbstractConsumer, JsonConsumer, ConsumerFactory
+│   │   ├── bean/        # KafkaEvent
+│   │   ├── enums/       # MessageTypeEnum
+│   │   ├── executor/    # ConsumerExecutor, IExecutor
+│   │   ├── job/         # ConsumerJob
+│   │   ├── processor/   # AbstractMessageProcessor, BiMonitorTopicProcessor, etc.
+│   │   ├── topic/       # Topic config model + parsing
+│   │   └── util/        # DateUtil, JsonUtil
+│   ├── exception/       # KafkaConnectionException
+│   ├── processor/       # PostN4DataToBiTopicProcessor, BiMonitorAggTopicProcessor
+│   ├── producer/        # KafkaProducerService, BiTopicProducer, KafkaProducerFactory
+│   └── serializer/      # KafkaObjectSerializer, KafkaObjectDeserializer
+├── parser/              # IBusEventParser, QueueBusEventParser
+├── repository/          # SharedEntityManager, PrimaryKeyConfigurer
+│   ├── annotation/      # RelationType, Derived
+│   └── mapper/          # BiMonitorObjectMappings, IBiMonitorObjectMapping
+├── rest/                # IRestServices, ICsvFileServices
+│   └── registry/        # RestServiceRegistry
+├── service/
+│   ├── auxiliary/       # AbstractAuxEntityService, IAuxEntityService
+│   ├── csv/             # CsvFileParser, CsvParseException
+│   └── parallel/        # AbstractAggregationService, AbstractDistributedService, queue
+├── transformer/         # Abstract 1st/2nd/Agg stage transformers + interfaces
+└── util/                # Utilities, value objects
+```
+
+---
+
+## 3. Critical Contracts — DO NOT BREAK
+
+These interfaces and abstract classes define the API contract for all downstream consumers:
+
+### Service Registration
+- `IAuxEntityService<T>` — auxiliary entity processing
+- `AbstractAuxEntityService<T>` — base impl; `getN4Entity()` keys the `ServiceRegistry`
+- `ServiceRegistry` — discovers `AbstractAuxEntityService` beans, maps by N4 entity name
+- `DistributedServiceRegistry` — discovers `IDistributedService` beans by `getDistributedServiceName()`
+- `RestServiceRegistry` — discovers `IRestServices` beans by `getServiceName()`
+
+### Transformation Pipeline
+- `IBiMonitorObjectTransformer<T>` — 1st stage contract
+- `IBiMonitorObject2ndStageTransformer` — 2nd stage contract
+- `IBiMonitorAggObjectTransformer<G>` — agg stage contract
+- `AbstractBiMonitorObject1stStageTransformer<T>` — base 1st stage
+- `AbstractBiMonitorObject2ndStageTransformer<G>` — base 2nd stage (extends Agg base)
+- `AbstractBiMonitorObjectAggStageTransformer<G>` — base agg stage
+
+### Initialization
+- `BeanInitializationService` — ordered global init (extends `OrderInitialService`)
+- `MultiTenantInitializationService` — per-tenant init
+- `MultiTenantFileInitializationService` — per-tenant file-based init
+- `InitializerService` — orchestrates the full startup sequence
+
+### Kafka
+- `IConsumer`, `AbstractConsumer<K,V>` — consumer framework
+- `MessageProcessor<K,V>` — record processing interface
+- `IExecutor`, `ConsumerExecutor` — starts consumers
+- `IKafkaProducer`, `KafkaProducerService` — producer
+
+---
+
+## 4. Initialization Order
+
+`InitializerService.initialize()` runs this sequence:
+
+1. `applicationContextHolder.initialize()`
+2. `multiTenantService.initialize()` — loads `Tenant.csv`
+3. `BeanInitializationService` beans (sorted by `initializeOrder()`):
+   - Order 1: `ServiceRegistry`
+   - Order 2: `DistributedServiceRegistry`
+   - Order 3: `BiMonitorObjectMappings`
+   - Order 4: `RestServiceRegistry`
+   - Order 5: `TableWhitelistConfig`
+   - Order 7: `TimeZoneConverter`
+   - **Order 6 is free** for app-specific init
+4. Per-tenant loop: `TenantContext.setCurrentTenant()` →
+   - `MultiTenantInitializationService` beans (Flyway runs here at order 1)
+   - `MultiTenantFileInitializationService` beans (CSV loads with `{GROUP_ID}` path substitution)
+   - `TenantContext.clear()`
+
+- DO: Use `initializeOrder()` 6+ for app-specific `BeanInitializationService`
+- DON'T: Change framework initialization orders (1-5, 7) without coordinating all consumers
+
+---
+
+## 5. REST Endpoints
+
+`MessageRecieveController` exposes (under `/bimonitor`):
+
+| Method | Path | Purpose |
+|--------|------|---------|
+| POST | `/bimonitor/event/process` | Process single entity event (aux → 1st stage) |
+| POST | `/bimonitor/event/distributed` | Process distributed/agg event |
+| POST | `/bimonitor/rest/file/upload/{clientId}/{name}` | CSV file upload |
+
+- DON'T: Create additional `@RestController` classes in app modules
+- DON'T: Change these endpoints without updating all consumers
+
+---
+
+## 6. Multi-Tenancy
+
+- `TenantContext` — `ThreadLocal<String>` for current tenant
+- `CustomMultiTenantConnectionProvider` — Hibernate connection routing per group
+- `TenantSchemaResolver` — resolves current tenant for Hibernate
+- `MultiTenantService` — loads tenant config from CSV, manages datasource map
+
+- DO: Always `TenantContext.setCurrentTenant()` before processing
+- DO: Always `TenantContext.clear()` in `finally` block
+- DON'T: Access `TenantContext` from a different thread than the one that set it
+- DON'T: Hardcode tenant identifiers
+
+---
+
+## 7. Entity Base Classes
+
+| Class | Purpose | Used By |
+|-------|---------|---------|
+| `IBiMonitorObject` | Core domain interface | All entities |
+| `BaseBiMonitorObject` | Base impl with field changes | OM entities |
+| `AuditEntity` | Audit fields (eventTime, lastModTime, kafkaEventTime, version) | Aux entities |
+| `MultiTenantIdentity` | Composite ID (client_id + gkey) | Most aux entities |
+| `BiMonitorTransformObject<T>` | Wraps entity + event for transformation | 1st-stage input |
+
+---
+
+## 8. Exception Types
+
+| Exception | When to Throw |
+|-----------|--------------|
+| `DatabaseConnectionException` | DB connectivity failures |
+| `RecordNotFoundException` | Expected data missing |
+| `StartupFileNotFoundException` | Missing initialization files (CSV, config) |
+| `CsvParseException` | CSV parsing errors |
+| `KafkaConnectionException` | Kafka send/connect failures |
+
+- DO: All exceptions extend `RuntimeException`
+- DO: Log at `error` before throwing
+- DON'T: Create checked exceptions
+
+---
+
+## 9. Kafka Infrastructure
+
+**Producers:**
+- `KafkaProducerService` — sync send with 10s timeout, per-topic producer cache
+- `StringSerializer` for key and value
+- `MAX_REQUEST_SIZE_CONFIG` = 25 MB
+
+**Consumers:**
+- `AbstractConsumer` — manual commit, `read_committed` isolation, `earliest` offset reset
+- `ConsumerFactory` — creates `JsonConsumer` for `MessageTypeEnum.JSON`
+- Topic config via `TopicXmlParser` parsing `topic.xml`
+
+**Processors (framework-provided):**
+- `PostN4DataToBiTopicProcessor` — bridges N4 → BI topic
+- `BiMonitorTopicProcessor` — processes BI topic events
+- `BiMonitorAggTopicProcessor` — processes aggregation events
+
+---
+
+## 10. Publishing & Versioning
+
+- `bootJar` is **disabled**; publishes as plain library JAR
+- Published to Nexus via `maven-publish`
+- Consumers reference: `com.navis.framework:bimonitor-framework:<version>`
+- Version changes here require updates in ALL consumer `build.gradle` files:
+  - `bimonitor/bimonitor-app/build.gradle`
+  - `bi-consumer/build.gradle`
+  - `analytics/java/Analytics-Consumer/build.gradle`
+
+---
+
+## 11. Code Standards Specific to Framework
+
+- DO: Use `@Autowired` field injection (not constructor — matches codebase pattern)
+- DO: Use `@Autowired(required = false)` on `List<...>` for registry discovery
+- DO: Prefix all parameters with `in`: `inJson`, `inKey`, `inTopicName`
+- DO: Logger: `private static final Logger LOGGER = LogManager.getLogger(<ClassName>.class);`
+- DON'T: Use SLF4J or `@Slf4j` — Log4j2 only
+- DON'T: Add Spring Boot starters that pull in Logback
